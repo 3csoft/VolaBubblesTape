@@ -201,6 +201,141 @@ namespace VolaBubbles
         [InputParameter("Market Profile Opacity (0.0..1.0)", 80)]
         public double MarketProfileOpacity = 0.55;
 
+        // --- MTF 3MA ---
+
+        [InputParameter("Show MTF 3MA", 100)]
+        public bool ShowMtf3Ma = true;
+
+        [InputParameter("Source price", 101, variants: new object[]
+        {
+            "Close", PriceType.Close,
+            "Open", PriceType.Open,
+            "High", PriceType.High,
+            "Low", PriceType.Low,
+            "Typical", PriceType.Typical,
+            "Median", PriceType.Median,
+            "Weighted", PriceType.Weighted
+        })]
+        public PriceType SourcePrice = PriceType.Close;
+
+        [InputParameter("MA1 period", 110, 1, 9999, 1, 0)]
+        public int Ma1Period = 20;
+
+        [InputParameter("MA1 mode", 111, variants: new object[]
+        {
+            "SMA", MaMode.SMA,
+            "EMA", MaMode.EMA
+        })]
+        public MaMode Ma1Mode = MaMode.EMA;
+
+        [InputParameter("MA1 color", 112)]
+        public Color Ma1Color = Color.DodgerBlue;
+
+        [InputParameter("MA2 period", 120, 1, 9999, 1, 0)]
+        public int Ma2Period = 50;
+
+        [InputParameter("MA2 mode", 121, variants: new object[]
+        {
+            "SMA", MaMode.SMA,
+            "EMA", MaMode.EMA
+        })]
+        public MaMode Ma2Mode = MaMode.EMA;
+
+        [InputParameter("MA2 color", 122)]
+        public Color Ma2Color = Color.Goldenrod;
+
+        [InputParameter("MA3 period", 130, 1, 9999, 1, 0)]
+        public int Ma3Period = 100;
+
+        [InputParameter("MA3 mode", 131, variants: new object[]
+        {
+            "SMA", MaMode.SMA,
+            "EMA", MaMode.EMA
+        })]
+        public MaMode Ma3Mode = MaMode.SMA;
+
+        [InputParameter("MA3 color", 132)]
+        public Color Ma3Color = Color.MediumSeaGreen;
+
+        [InputParameter("Cloud color", 140)]
+        public Color CloudColor = Color.FromArgb(65, Color.DeepSkyBlue);
+
+        [InputParameter("Fill between min/max period MAs", 141)]
+        public bool FillMinMax = true;
+
+        [InputParameter("MTF confirmation", 150)]
+        public bool MtfConfirmation = false;
+
+        [InputParameter("MTF timeframe", 151)]
+        public Period MtfPeriod = Period.HOUR1;
+
+        [InputParameter("MTF EMA1 period", 152, 1, 9999, 1, 0)]
+        public int MtfEma1Period = 20;
+
+        [InputParameter("MTF EMA2 period", 153, 1, 9999, 1, 0)]
+        public int MtfEma2Period = 50;
+
+        [InputParameter("MTF EMA1 color", 154)]
+        public Color MtfEma1Color = Color.OrangeRed;
+
+        [InputParameter("MTF EMA1 style", 155, variants: new object[]
+        {
+            "Solid", LineStyle.Solid,
+            "Dash", LineStyle.Dash,
+            "Dot", LineStyle.Dot,
+            "DashDot", LineStyle.DashDot,
+            "Points", LineStyle.Points,
+            "StepLine", LineStyle.StepLine
+        })]
+        public LineStyle MtfEma1Style = LineStyle.Dash;
+
+        [InputParameter("MTF EMA1 width", 156, 1, 10, 1, 0)]
+        public int MtfEma1Width = 2;
+
+        [InputParameter("MTF EMA2 color", 157)]
+        public Color MtfEma2Color = Color.MediumOrchid;
+
+        [InputParameter("MTF EMA2 style", 158, variants: new object[]
+        {
+            "Solid", LineStyle.Solid,
+            "Dash", LineStyle.Dash,
+            "Dot", LineStyle.Dot,
+            "DashDot", LineStyle.DashDot,
+            "Points", LineStyle.Points,
+            "StepLine", LineStyle.StepLine
+        })]
+        public LineStyle MtfEma2Style = LineStyle.Dash;
+
+        [InputParameter("MTF EMA2 width", 159, 1, 10, 1, 0)]
+        public int MtfEma2Width = 2;
+
+        [InputParameter("Show MTF Bias Tape", 170)]
+        public bool ShowMtfBiasTape = true;
+
+        [InputParameter("MTF Bias Tape height", 171, 2, 40, 1, 0)]
+        public int MtfBiasTapeHeight = 8;
+
+        [InputParameter("MTF Bias Tape long color", 172)]
+        public Color MtfBiasTapeLongColor = Color.LimeGreen;
+
+        [InputParameter("MTF Bias Tape short color", 173)]
+        public Color MtfBiasTapeShortColor = Color.OrangeRed;
+
+        [InputParameter("Show round levels", 180)]
+        public bool ShowRoundLevels = true;
+
+        [InputParameter("Level step", 181, 1, 100000, 1, 0)]
+        public int LevelStep = 100;
+
+        [InputParameter("Levels above/below", 182, 1, 50, 1, 0)]
+        public int LevelsAboveBelow = 5;
+
+        [InputParameter("Level color", 183)]
+        public Color LevelColor = Color.Gray;
+
+        [InputParameter("Level width", 184, 1, 10, 1, 0)]
+        public int LevelWidth = 2;
+
         // Price Targets — kikapcsolva a UI-ból; PriceTargetsFeatureEnabled = true esetén aktiválható.
         private const bool PriceTargetsFeatureEnabled = false;
 
@@ -277,11 +412,37 @@ namespace VolaBubbles
         // Backfill: egy CancellationTokenSource amit OnClear/újra-OnInit megsemmisít,
         // hogy a háttérben futó history lekérés ne zavarja a friss állapotot.
         private CancellationTokenSource backfillCts;
+        private bool backfillAttempted;
+
+        // QT restart/workspace restore: OnInit gyakran Symbol nélkül fut.
+        // A ténylegesen feliratkozott Symbol-t külön követjük, és lazy újra-attacholunk.
+        private Symbol subscribedSymbol;
+        private bool mtfInitAttempted;
+
+        // MTF 3MA állapot
+        private Indicator ma1;
+        private Indicator ma2;
+        private Indicator ma3;
+        private HistoricalData mtfHistory;
+        private Indicator mtfEma1;
+        private Indicator mtfEma2;
+        private bool minMaxCloudActive;
+        private int activeCloudLine1 = -1;
+        private int activeCloudLine2 = -1;
 
         public VolaBubbles() : base()
         {
             Name = "VolaBubbles Tape";
+            Description = "Order flow tape with optional MTF 3MA overlay";
+
+            AddLineSeries("MA1", Ma1Color, 2, LineStyle.Solid);
+            AddLineSeries("MA2", Ma2Color, 2, LineStyle.Solid);
+            AddLineSeries("MA3", Ma3Color, 2, LineStyle.Solid);
+            AddLineSeries("MTF EMA1", MtfEma1Color, MtfEma1Width, MtfEma1Style);
+            AddLineSeries("MTF EMA2", MtfEma2Color, MtfEma2Width, MtfEma2Style);
+
             SeparateWindow = false;
+            OnBackGround = false;
         }
 
         protected override void OnInit()
@@ -333,35 +494,38 @@ namespace VolaBubbles
                 profileTrades.Clear();
             }
 
-            if (this.Symbol != null)
-            {
-                // Defensive: leiratkozás előbb, hogy ne duplázódjon az event handler,
-                // ha az OnInit-et a Quantower OnClear nélkül hívja meg.
-                this.Symbol.NewLast -= this.Symbol_NewLast;
-                this.Symbol.NewLevel2 -= this.Symbol_NewLevel2;
-
-                this.Symbol.NewLast += this.Symbol_NewLast;
-                // L2: a feliratkozás kéri a vendor order book streamjét (heatmap-hez szükséges).
-                this.Symbol.NewLevel2 += this.Symbol_NewLevel2;
-            }
+            backfillAttempted = false;
+            mtfInitAttempted = false;
 
             lastHeatmapSampleMs = long.MinValue / 2;
 
+            // QT restartkor a Symbol gyakran még null — a EnsureRuntimeReady később újrapróbálja.
+            EnsureRuntimeReady();
+
             tapeTimer = new Timer(OnTapeTick, null, 0, 33);
 
-            // Backfill az ablak hosszára (pl. 30 perc) háttérszálon, hogy ne blokkolja az OnInit-et.
-            // A POC indulás után azonnal pontos lesz, nem kell megvárni, amíg élő tick-ekből felépül.
-            StartBackgroundBackfill();
             if (PriceTargetsFeatureEnabled)
                 SubscribeChartDrawings();
 
             UpdateShortName();
         }
 
+        protected override void OnUpdate(UpdateArgs args)
+        {
+            EnsureRuntimeReady();
+
+            try { UpdateMtf3Ma(); }
+            catch { /* MTF hiba ne ölje meg a tape indikátort */ }
+        }
+
         protected override void OnClear()
         {
             if (PriceTargetsFeatureEnabled)
                 UnsubscribeChartDrawings();
+
+            try { DisposeMtf3Ma(); } catch { }
+            mtfInitAttempted = false;
+            backfillAttempted = false;
 
             var t = tapeTimer;
             tapeTimer = null;
@@ -372,11 +536,7 @@ namespace VolaBubbles
             try { cts?.Cancel(); } catch { }
             cts?.Dispose();
 
-            if (this.Symbol != null)
-            {
-                this.Symbol.NewLast -= this.Symbol_NewLast;
-                this.Symbol.NewLevel2 -= this.Symbol_NewLevel2;
-            }
+            UnsubscribeSymbolEvents();
 
             clock.Stop();
 
@@ -389,6 +549,94 @@ namespace VolaBubbles
                 currentBucketVolumes.Clear();
                 profileTrades.Clear();
             }
+        }
+
+        /// <summary>
+        /// QT restart / workspace restore esetén OnInit sokszor Symbol nélkül fut.
+        /// OnUpdate / timer / paint hívásakor újra-attacholjuk a runtime függőségeket.
+        /// </summary>
+        private void EnsureRuntimeReady()
+        {
+            if (!clock.IsRunning)
+                clock.Start();
+
+            EnsureSymbolSubscriptions();
+            EnsureMtfInitialized();
+            EnsureBackfillStarted();
+        }
+
+        private void EnsureSymbolSubscriptions()
+        {
+            var symbol = this.Symbol;
+            if (ReferenceEquals(subscribedSymbol, symbol))
+                return;
+
+            UnsubscribeSymbolEvents();
+
+            if (symbol == null)
+                return;
+
+            // Defensive: leiratkozás előbb, hogy ne duplázódjon a handler.
+            symbol.NewLast -= Symbol_NewLast;
+            symbol.NewLevel2 -= Symbol_NewLevel2;
+            symbol.NewLast += Symbol_NewLast;
+            // L2: a feliratkozás kéri a vendor order book streamjét (heatmap-hez szükséges).
+            symbol.NewLevel2 += Symbol_NewLevel2;
+            subscribedSymbol = symbol;
+        }
+
+        private void UnsubscribeSymbolEvents()
+        {
+            if (subscribedSymbol == null)
+                return;
+
+            try
+            {
+                subscribedSymbol.NewLast -= Symbol_NewLast;
+                subscribedSymbol.NewLevel2 -= Symbol_NewLevel2;
+            }
+            catch { }
+
+            subscribedSymbol = null;
+        }
+
+        private void EnsureMtfInitialized()
+        {
+            if (!ShowMtf3Ma)
+                return;
+            if (ma1 != null)
+                return;
+            if (this.Symbol == null || this.HistoricalData == null || this.HistoricalData.Count == 0)
+                return;
+            if (mtfInitAttempted)
+                return;
+
+            mtfInitAttempted = true;
+            try { InitMtf3Ma(); }
+            catch
+            {
+                // Átmeneti QT init hiba: engedjük újrapróbálni, amint lesz Symbol/history.
+                mtfInitAttempted = false;
+            }
+        }
+
+        private void EnsureBackfillStarted()
+        {
+            if (backfillAttempted)
+                return;
+            if (this.Symbol == null)
+                return;
+
+            bool vp = IsVolumeProfileActive && VolumeProfileBackfill;
+            bool hist = ShowHistoricalBubbles && HistoricalBubbleBackfill;
+            if (!vp && !hist)
+            {
+                backfillAttempted = true;
+                return;
+            }
+
+            backfillAttempted = true;
+            StartBackgroundBackfill();
         }
 
         private void UpdateShortName()
@@ -465,6 +713,7 @@ namespace VolaBubbles
         {
             try
             {
+                EnsureRuntimeReady();
                 long now = clock.ElapsedMilliseconds;
 
                 lock (stateLock)
@@ -515,7 +764,9 @@ namespace VolaBubbles
                 return;
             }
 
-            DateTime chartTime = GetCurrentChartTime();
+            // GetChartX a chart bar TimeLeft időzónájával dolgozik — ne UTC now-t használjunk,
+            // különben a bubik a chart periódusától függően elcsúsznak / eltűnnek.
+            DateTime chartTime = GetHistoricalBubbleChartTime();
             foreach (var kvp in currentBucketVolumes)
             {
                 double delta = kvp.Value.BuyVolume - kvp.Value.SellVolume;
@@ -546,6 +797,23 @@ namespace VolaBubbles
         {
             try { return Core.Instance?.TimeUtils?.DateTimeUtcNow ?? DateTime.UtcNow; }
             catch { return DateTime.UtcNow; }
+        }
+
+        /// <summary>
+        /// Chart-koordinátákhoz igazított idő: a legfrissebb bar TimeLeft-je,
+        /// hogy a hisztorikus bubik a gyertyákkal egy vonalban rajzolódjanak.
+        /// </summary>
+        private DateTime GetHistoricalBubbleChartTime()
+        {
+            try
+            {
+                var hd = this.HistoricalData;
+                if (hd != null && hd.Count > 0 && hd[0] != null)
+                    return hd[0].TimeLeft;
+            }
+            catch { /* chart history not ready */ }
+
+            return GetCurrentChartTime();
         }
 
         private void TrimHistoricalBubbles()
@@ -663,13 +931,22 @@ namespace VolaBubbles
 
         public override void OnPaintChart(PaintChartEventArgs args)
         {
+            // QT restartkor a base line-series paint elszállhat (MTF még nincs kész) —
+            // ne blokkolja a tape rajzolást.
+            try { base.OnPaintChart(args); } catch { }
+
+            EnsureRuntimeReady();
+
             var chart = this.CurrentChart;
             if (chart == null) return;
 
             // Chart overlay-k — history/tape nélkül is rajzolódnak.
-            DrawOpenOrderIndicator(args);
+            // MTF paint soha ne akadályozza a tape rajzolást (try/catch + a tape előbb megy).
+            try { DrawOpenOrderIndicator(args); } catch { }
             if (PriceTargetsFeatureEnabled)
-                DrawPriceTargetsTickLabel(args);
+            {
+                try { DrawPriceTargetsTickLabel(args); } catch { }
+            }
             UpdateShortName();
 
             var mainWindow = chart.MainWindow;
@@ -678,7 +955,12 @@ namespace VolaBubbles
             var converter = mainWindow.CoordinatesConverter;
             if (converter == null) return;
 
-            if (this.HistoricalData == null || this.HistoricalData.Count == 0) return;
+            if (this.HistoricalData == null || this.HistoricalData.Count == 0)
+            {
+                try { PaintMtfRoundLevels(args); } catch { }
+                try { PaintMtfBiasTape(args); } catch { }
+                return;
+            }
 
             double barsWidth = chart.BarsWidth;
             if (barsWidth <= 0) return;
@@ -687,41 +969,45 @@ namespace VolaBubbles
             float lastBarLeftX = (float)converter.GetChartX(lastBar.TimeLeft);
             float tapeLeftX = lastBarLeftX + (float)barsWidth;
             float tapeRightX = tapeLeftX + TapeWidthBars * (float)barsWidth;
-            if (tapeRightX <= tapeLeftX) return;
 
-            var clientRect = mainWindow.ClientRectangle;
-            float top = clientRect.Top;
-            float height = clientRect.Bottom - clientRect.Top;
-
-            Graphics gr = args.Graphics;
-            var state = gr.Save();
-            try
+            if (tapeRightX > tapeLeftX && args.Graphics != null)
             {
-                gr.SmoothingMode = SmoothingMode.AntiAlias;
+                var clientRect = mainWindow.ClientRectangle;
+                float top = clientRect.Top;
+                float height = clientRect.Bottom - clientRect.Top;
 
-                DrawHistoricalBubbles(gr, converter, tapeLeftX, top, height);
-
-                gr.SetClip(new RectangleF(tapeLeftX, top, tapeRightX - tapeLeftX, height));
-
-                if (ShowHeatmap)
+                Graphics gr = args.Graphics;
+                var state = gr.Save();
+                try
                 {
-                    long now = clock.ElapsedMilliseconds;
-                    lock (stateLock)
-                        SampleDom(now);
-                    DrawHeatmap(gr, converter, tapeLeftX, tapeRightX);
+                    gr.SmoothingMode = SmoothingMode.AntiAlias;
+
+                    DrawHistoricalBubbles(gr, converter, tapeLeftX, top, height);
+
+                    gr.SetClip(new RectangleF(tapeLeftX, top, tapeRightX - tapeLeftX, height));
+
+                    if (ShowHeatmap)
+                    {
+                        long now = clock.ElapsedMilliseconds;
+                        lock (stateLock)
+                            SampleDom(now);
+                        DrawHeatmap(gr, converter, tapeLeftX, tapeRightX);
+                    }
+
+                    DrawMarketProfile(gr, converter, tapeLeftX, tapeRightX);
+                    DrawVolumeProfilePoc(gr, converter, tapeLeftX, tapeRightX);
+
+                    DrawBidAskLines(gr, converter, tapeLeftX, tapeRightX);
+                    DrawBubbles(gr, converter, tapeLeftX, tapeRightX);
                 }
-
-                DrawMarketProfile(gr, converter, tapeLeftX, tapeRightX);
-                DrawVolumeProfilePoc(gr, converter, tapeLeftX, tapeRightX);
-
-                DrawBidAskLines(gr, converter, tapeLeftX, tapeRightX);
-                DrawBubbles(gr, converter, tapeLeftX, tapeRightX);
-            }
-            finally
-            {
-                gr.Restore(state);
+                finally
+                {
+                    gr.Restore(state);
+                }
             }
 
+            try { PaintMtfRoundLevels(args); } catch { }
+            try { PaintMtfBiasTape(args); } catch { }
         }
 
         private void DrawBidAskLines(Graphics gr, IChartWindowCoordinatesConverter converter, float tapeLeftX, float tapeRightX)
@@ -1042,21 +1328,36 @@ namespace VolaBubbles
 
             if (snapshot.Length == 0) return;
 
+            float clientLeft = 0f;
+            try
+            {
+                var mainWindow = this.CurrentChart?.MainWindow;
+                if (mainWindow != null)
+                    clientLeft = mainWindow.ClientRectangle.Left;
+            }
+            catch { /* chart not ready */ }
+
+            float clipLeft = Math.Min(0f, clientLeft);
+            float clipWidth = chartRightX - clipLeft;
+            if (clipWidth <= 0) return;
+
             var clipState = gr.Save();
             try
             {
-                gr.SetClip(new RectangleF(0, top, chartRightX, height));
+                gr.SetClip(new RectangleF(clipLeft, top, clipWidth, height));
 
                 using (var volumeFont = new Font("Arial", 8f, FontStyle.Bold))
                 using (var volumeBrush = new SolidBrush(VolumeTextColor))
                 using (var outlinePen = new Pen(Color.FromArgb(220, Color.White), 1f))
                 using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
+                    float maxRadius = MaxRadius > 0 ? MaxRadius : 50;
                     for (int i = 0; i < snapshot.Length; i++)
                     {
                         var bubble = snapshot[i];
                         float x = (float)converter.GetChartX(bubble.TimeLeft);
-                        if (x < 0 || x > chartRightX) continue;
+                        // A chart bal széle nem mindig 0 (pl. árskála) — ne vágjuk le tévesen.
+                        if (x + maxRadius < clientLeft || x > chartRightX) continue;
 
                         float y = (float)converter.GetChartY(bubble.Price);
                         DrawBubbleAt(gr, x, y, bubble.Delta, bubble.Volume, volumeFont, volumeBrush, outlinePen, sf, HistoricalPosColor, HistoricalNegColor);
@@ -2731,33 +3032,40 @@ namespace VolaBubbles
             catch { nowUtc = DateTime.UtcNow; }
             DateTime fromUtc = nowUtc.AddMinutes(-lookbackMin);
 
-            bool gotTicks = TryBackfillHistoricalBubblesFromTickHistory(fromUtc, nowUtc, token);
+            bool gotTicks = TryBackfillHistoricalBubblesFromTickHistory(fromUtc, token);
             if (token.IsCancellationRequested) return;
 
             if (!gotTicks)
-                TryBackfillHistoricalBubblesFromChartBars(fromUtc, nowUtc, token);
+                TryBackfillHistoricalBubblesFromChartBars(lookbackMin, token);
 
             lock (stateLock)
                 TrimHistoricalBubbles();
         }
 
-        private bool TryBackfillHistoricalBubblesFromTickHistory(DateTime fromUtc, DateTime toUtc, CancellationToken token)
+        private bool TryBackfillHistoricalBubblesFromTickHistory(DateTime fromUtc, CancellationToken token)
         {
+            HistoricalData hist = null;
             try
             {
                 var symbol = this.Symbol;
                 if (symbol == null) return false;
 
-                HistoricalData hist = symbol.GetHistory(Period.TICK1, HistoryType.Last, fromUtc, toUtc);
+                var historyType = symbol.HistoryType != default ? symbol.HistoryType : HistoryType.Last;
+
+                // Jobb határ nélkül: a Quantower a realtime végéig tölti (megbízhatóbb, mint a szűk toUtc).
+                hist = symbol.GetHistory(Period.TICK1, historyType, fromUtc);
                 if (hist == null || hist.Count == 0) return false;
 
-                var ticks = new List<(DateTime Time, double Price, double Size, AggressorFlag Agg)>();
+                var ticks = new List<(DateTime Time, double Price, double Size, AggressorFlag Agg)>(hist.Count);
                 for (int i = 0; i < hist.Count; i++)
                 {
                     if (token.IsCancellationRequested) return false;
 
                     var item = hist[i];
                     if (item == null) continue;
+
+                    // A lookback ablakot a tick saját idejével szűrjük (bármilyen chart periódus mellett).
+                    if (item.TimeLeft < fromUtc) continue;
 
                     DateTime time = item.TimeLeft;
                     double price = 0;
@@ -2796,23 +3104,32 @@ namespace VolaBubbles
             {
                 return false;
             }
+            finally
+            {
+                try { hist?.Dispose(); } catch { }
+            }
         }
 
-        private bool TryBackfillHistoricalBubblesFromChartBars(DateTime fromUtc, DateTime toUtc, CancellationToken token)
+        private bool TryBackfillHistoricalBubblesFromChartBars(int lookbackMin, CancellationToken token)
         {
             try
             {
                 var hd = this.HistoricalData;
                 if (hd == null || hd.Count == 0) return false;
 
+                // A chart TimeLeft időzónájában számoljuk az ablakot (ne UTC-vel keverjük).
+                DateTime fromChart = hd[0].TimeLeft.AddMinutes(-lookbackMin);
+
+                // HistoricalData[0] = legfrissebb, [Count-1] = legrégebbi.
+                // A lookback határánál break — ne a legrégebbitől induljunk (az rögtön kilépne).
                 var bars = new List<(DateTime Time, double Price, double Volume)>();
-                for (int i = hd.Count - 1; i >= 0; i--)
+                for (int i = 0; i < hd.Count; i++)
                 {
                     if (token.IsCancellationRequested) return false;
 
                     var item = hd[i];
                     if (item == null) continue;
-                    if (item.TimeLeft < fromUtc) break;
+                    if (item.TimeLeft < fromChart) break;
 
                     double price = 0;
                     double vol = 0;
@@ -3056,6 +3373,352 @@ namespace VolaBubbles
             catch
             {
                 return false;
+            }
+        }
+
+        // --- MTF 3MA ---
+
+        private void InitMtf3Ma()
+        {
+            DisposeMtf3Ma();
+
+            if (!ShowMtf3Ma)
+                return;
+
+            ma1 = Core.Instance.Indicators.BuiltIn.MA(Ma1Period, SourcePrice, Ma1Mode);
+            ma2 = Core.Instance.Indicators.BuiltIn.MA(Ma2Period, SourcePrice, Ma2Mode);
+            ma3 = Core.Instance.Indicators.BuiltIn.MA(Ma3Period, SourcePrice, Ma3Mode);
+
+            AddIndicator(ma1);
+            AddIndicator(ma2);
+            AddIndicator(ma3);
+
+            if (MtfConfirmation)
+                InitMtfOverlay();
+
+            ApplyMtfLineAppearance();
+        }
+
+        private void UpdateMtf3Ma()
+        {
+            if (!ShowMtf3Ma || ma1 == null || ma2 == null || ma3 == null)
+            {
+                ClearMtfLineValues();
+                return;
+            }
+
+            var v1 = ma1.GetValue();
+            var v2 = ma2.GetValue();
+            var v3 = ma3.GetValue();
+
+            SetValue(v1, 0);
+            SetValue(v2, 1);
+            SetValue(v3, 2);
+
+            UpdateMtfValues();
+
+            var valuesAreFinite = IsFinite(v1) && IsFinite(v2) && IsFinite(v3);
+            var (minPeriodLine, maxPeriodLine) = GetMinMaxPeriodLineIndices();
+
+            var shouldShowCloud = FillMinMax && valuesAreFinite && minPeriodLine != maxPeriodLine;
+            UpdateMinMaxCloud(minPeriodLine, maxPeriodLine, shouldShowCloud);
+        }
+
+        private void DisposeMtf3Ma()
+        {
+            DisposeCurrentMaIndicators();
+            DisposeMtfResources();
+
+            if (minMaxCloudActive && activeCloudLine1 >= 0 && activeCloudLine2 >= 0)
+                EndCloud(activeCloudLine1, activeCloudLine2, Color.Empty);
+
+            minMaxCloudActive = false;
+            activeCloudLine1 = -1;
+            activeCloudLine2 = -1;
+        }
+
+        private void ClearMtfLineValues()
+        {
+            SetValue(double.NaN, 0);
+            SetValue(double.NaN, 1);
+            SetValue(double.NaN, 2);
+            SetValue(double.NaN, 3);
+            SetValue(double.NaN, 4);
+        }
+
+        private void PaintMtfRoundLevels(PaintChartEventArgs args)
+        {
+            if (!ShowMtf3Ma || !ShowRoundLevels || LevelStep <= 0 || LevelsAboveBelow <= 0)
+                return;
+
+            // MainWindow-t használunk (Windows[index] a v1.147-ben lehet null / NRE).
+            var window = CurrentChart?.MainWindow;
+            if (window == null || !window.IsMainWindow)
+                return;
+
+            var graphics = args?.Graphics;
+            var converter = window.CoordinatesConverter;
+            if (graphics == null || converter == null)
+                return;
+
+            double price;
+            try { price = GetPrice(PriceType.Close); }
+            catch { return; }
+            if (!IsFinite(price))
+                return;
+
+            var step = (double)LevelStep;
+            var baseBelow = Math.Floor(price / step) * step;
+            var baseAbove = baseBelow + step;
+
+            var left = args.Rectangle.Left;
+            var right = args.Rectangle.Right;
+
+            var previousClip = graphics.ClipBounds;
+            graphics.SetClip(args.Rectangle);
+
+            using var pen = new Pen(LevelColor, Math.Max(1, LevelWidth));
+
+            for (var i = 0; i < LevelsAboveBelow; i++)
+            {
+                DrawMtfLevelLine(graphics, converter, pen, left, right, baseBelow - i * step);
+                DrawMtfLevelLine(graphics, converter, pen, left, right, baseAbove + i * step);
+            }
+
+            graphics.SetClip(previousClip);
+        }
+
+        private static void DrawMtfLevelLine(Graphics graphics, IChartWindowCoordinatesConverter converter, Pen pen, int left, int right, double price)
+        {
+            var y = (float)converter.GetChartY(price);
+            graphics.DrawLine(pen, left, y, right, y);
+        }
+
+        private void PaintMtfBiasTape(PaintChartEventArgs args)
+        {
+            if (!ShowMtf3Ma || !ShowMtfBiasTape || !MtfConfirmation || HistoricalData == null)
+                return;
+
+            var window = CurrentChart?.MainWindow;
+            if (window == null || !window.IsMainWindow)
+                return;
+
+            var graphics = args?.Graphics;
+            var converter = window.CoordinatesConverter;
+            if (graphics == null || converter == null || CurrentChart == null)
+                return;
+
+            var barsWidth = Math.Max(1, CurrentChart.BarsWidth);
+            var tapeHeight = Math.Max(2, MtfBiasTapeHeight);
+            var top = args.Rectangle.Bottom - tapeHeight;
+
+            var leftIndex = Math.Max(0, args.LeftVisibleBarIndex);
+            var rightIndex = Math.Min(HistoricalData.Count - 1, args.RightVisibleBarIndex);
+            if (leftIndex > rightIndex)
+                return;
+
+            var previousClip = graphics.ClipBounds;
+            graphics.SetClip(args.Rectangle);
+
+            using var longBrush = new SolidBrush(MtfBiasTapeLongColor);
+            using var shortBrush = new SolidBrush(MtfBiasTapeShortColor);
+
+            for (var i = leftIndex; i <= rightIndex; i++)
+            {
+                var bias = GetMtfTapeBias(i);
+                if (bias == 0)
+                    continue;
+
+                if (HistoricalData[i, SeekOriginHistory.Begin] is not HistoryItemBar bar)
+                    continue;
+
+                var x = (float)converter.GetChartX(bar.TimeLeft);
+                graphics.FillRectangle(bias > 0 ? longBrush : shortBrush, x, top, barsWidth, tapeHeight);
+            }
+
+            graphics.SetClip(previousClip);
+        }
+
+        /// <summary>
+        /// +1 long (MA1 &lt; MA2 &lt; MTF1 &lt; MTF2), -1 short (MA1 &gt; MA2 &gt; MTF1 &gt; MTF2), 0 neutral.
+        /// </summary>
+        private int GetMtfTapeBias(int barIndexFromBegin)
+        {
+            var ma1Value = GetValue(barIndexFromBegin, 0, SeekOriginHistory.Begin);
+            var ma2Value = GetValue(barIndexFromBegin, 1, SeekOriginHistory.Begin);
+            var mtf1Value = GetValue(barIndexFromBegin, 3, SeekOriginHistory.Begin);
+            var mtf2Value = GetValue(barIndexFromBegin, 4, SeekOriginHistory.Begin);
+
+            if (!IsFinite(ma1Value) || !IsFinite(ma2Value) || !IsFinite(mtf1Value) || !IsFinite(mtf2Value))
+                return 0;
+
+            if (ma1Value > ma2Value && ma2Value > mtf1Value && mtf1Value > mtf2Value)
+                return -1;
+
+            if (ma1Value < ma2Value && ma2Value < mtf1Value && mtf1Value < mtf2Value)
+                return 1;
+
+            return 0;
+        }
+
+        private void InitMtfOverlay()
+        {
+            if (Symbol == null || HistoricalData == null || HistoricalData.Count == 0)
+                return;
+
+            // ToTime = default keeps the HTF series open so new bars keep updating in realtime.
+            mtfHistory = Symbol.GetHistory(new HistoryRequestParameters
+            {
+                Symbol = Symbol,
+                FromTime = HistoricalData.FromTime,
+                ToTime = default,
+                Aggregation = new HistoryAggregationTime(MtfPeriod, Symbol.HistoryType)
+            });
+
+            if (mtfHistory == null)
+                return;
+
+            mtfEma1 = Core.Instance.Indicators.BuiltIn.EMA(MtfEma1Period, SourcePrice);
+            mtfEma2 = Core.Instance.Indicators.BuiltIn.EMA(MtfEma2Period, SourcePrice);
+
+            mtfHistory.AddIndicator(mtfEma1);
+            mtfHistory.AddIndicator(mtfEma2);
+        }
+
+        private void UpdateMtfValues()
+        {
+            if (!MtfConfirmation || mtfHistory == null || mtfEma1 == null || mtfEma2 == null)
+            {
+                SetValue(double.NaN, 3);
+                SetValue(double.NaN, 4);
+                return;
+            }
+
+            if (mtfHistory.Count == 0)
+            {
+                SetValue(double.NaN, 3);
+                SetValue(double.NaN, 4);
+                return;
+            }
+
+            var index = mtfHistory.GetIndexByTime(Time().Ticks);
+            // If the LTF bar is past the last mapped HTF timestamp, keep using the latest HTF bar.
+            var offset = index < 0 ? 0 : (int)index;
+
+            var mtf1 = mtfEma1.GetValue(offset);
+            var mtf2 = mtfEma2.GetValue(offset);
+
+            if (!IsFinite(mtf1))
+                mtf1 = GetValue(1, 3);
+            if (!IsFinite(mtf2))
+                mtf2 = GetValue(1, 4);
+
+            SetValue(IsFinite(mtf1) ? mtf1 : double.NaN, 3);
+            SetValue(IsFinite(mtf2) ? mtf2 : double.NaN, 4);
+        }
+
+        private void DisposeCurrentMaIndicators()
+        {
+            if (ma1 != null)
+            {
+                RemoveIndicator(ma1);
+                ma1 = null;
+            }
+
+            if (ma2 != null)
+            {
+                RemoveIndicator(ma2);
+                ma2 = null;
+            }
+
+            if (ma3 != null)
+            {
+                RemoveIndicator(ma3);
+                ma3 = null;
+            }
+        }
+
+        private void DisposeMtfResources()
+        {
+            if (mtfHistory != null)
+            {
+                if (mtfEma1 != null)
+                    mtfHistory.RemoveIndicator(mtfEma1);
+
+                if (mtfEma2 != null)
+                    mtfHistory.RemoveIndicator(mtfEma2);
+
+                mtfHistory.Dispose();
+                mtfHistory = null;
+            }
+
+            mtfEma1 = null;
+            mtfEma2 = null;
+        }
+
+        private static bool IsFinite(double value)
+        {
+            return !double.IsNaN(value) && !double.IsInfinity(value);
+        }
+
+        private void ApplyMtfLineAppearance()
+        {
+            SetLineSeriesAppearance(0, Ma1Color, 2, LineStyle.Solid);
+            SetLineSeriesAppearance(1, Ma2Color, 2, LineStyle.Solid);
+            SetLineSeriesAppearance(2, Ma3Color, 2, LineStyle.Solid);
+            SetLineSeriesAppearance(3, MtfEma1Color, MtfEma1Width, MtfEma1Style);
+            SetLineSeriesAppearance(4, MtfEma2Color, MtfEma2Width, MtfEma2Style);
+        }
+
+        private void SetLineSeriesAppearance(int lineIndex, Color color, int width, LineStyle style)
+        {
+            if (lineIndex < 0 || lineIndex >= LinesSeries.Length || LinesSeries[lineIndex] == null)
+                return;
+
+            LinesSeries[lineIndex].Color = color;
+            LinesSeries[lineIndex].Width = width;
+            LinesSeries[lineIndex].Style = style;
+        }
+
+        private (int minLine, int maxLine) GetMinMaxPeriodLineIndices()
+        {
+            var periods = new[] { Ma1Period, Ma2Period, Ma3Period };
+            var minLine = 0;
+            var maxLine = 0;
+
+            for (var i = 1; i < periods.Length; i++)
+            {
+                if (periods[i] < periods[minLine])
+                    minLine = i;
+
+                if (periods[i] > periods[maxLine])
+                    maxLine = i;
+            }
+
+            return (minLine, maxLine);
+        }
+
+        private void UpdateMinMaxCloud(int line1, int line2, bool shouldBeActive)
+        {
+            var pairChanged = line1 != activeCloudLine1 || line2 != activeCloudLine2;
+
+            if (minMaxCloudActive && (pairChanged || !shouldBeActive))
+            {
+                EndCloud(activeCloudLine1, activeCloudLine2, Color.Empty);
+                minMaxCloudActive = false;
+            }
+
+            if (shouldBeActive && (!minMaxCloudActive || pairChanged))
+            {
+                BeginCloud(line1, line2, CloudColor);
+                minMaxCloudActive = true;
+                activeCloudLine1 = line1;
+                activeCloudLine2 = line2;
+            }
+            else if (!shouldBeActive)
+            {
+                activeCloudLine1 = -1;
+                activeCloudLine2 = -1;
             }
         }
     }

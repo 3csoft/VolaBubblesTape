@@ -1,7 +1,7 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <Platforms>AnyCPU</Platforms>
@@ -17,7 +17,7 @@
     into Quantower's indicators folder.
   -->
   <PropertyGroup>
-    <QuantowerBin Condition="'$(QuantowerBin)' == ''">C:\Quantower\TradingPlatform\v1.145.17\bin</QuantowerBin>
+    <QuantowerBin Condition="'$(QuantowerBin)' == ''">C:\Quantower\TradingPlatform\v1.147.10\bin</QuantowerBin>
     <QuantowerIndicators Condition="'$(QuantowerIndicators)' == ''">C:\Quantower\Settings\Scripts\Indicators\VolaBubbles</QuantowerIndicators>
   </PropertyGroup>
 
