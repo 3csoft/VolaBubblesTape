@@ -10,8 +10,9 @@ VolaBubbles renders a continuously moving lane to the right of the latest candle
 - **Level 2 heatmap** (optional) — periodic DOM snapshots as vertical price-level columns on the tape, colored by a hot palette (dark blue → purple → red → yellow) with running-max normalization and decay.
 - **Market profile** (optional) — horizontal volume histogram on the tape for the configured VP window, behind price action.
 - **Volume profile POC** (optional) — POC 1 and POC 2 lines over the same window.
+- **MTF 3MA overlay** (optional) — three moving averages with cloud fill, optional higher-timeframe EMA confirmation, round price levels, and an MTF bias tape.
 
-Tape elements drift left-to-right at a configurable pixel-per-second rate. Historical bubbles stay fixed to their bar time.
+Tape elements drift left-to-right at a configurable pixel-per-second rate. Historical bubbles stay fixed to their bar time. After a chart open or instrument switch, the indicator rebinds symbol/history even if Quantower sends `OnClear` without a following `OnInit`.
 
 ## Screenshots
 
@@ -21,10 +22,10 @@ Tape elements drift left-to-right at a configurable pixel-per-second rate. Histo
 
 ## Requirements
 
-- Quantower **v1.145+** (tested on v1.145.17)
+- Quantower **v1.145+** (tested on v1.147.10)
 - **Level 1** data for tape bubbles, bid/ask, historical bubbles, and volume profile.
 - **Level 2 / DOM** data for the L2 heatmap (e.g. Rithmic, CQG). Enable **Show L2 Heatmap** and ensure your connection provides order book data.
-- .NET 8 SDK if you want to build from source.
+- .NET 10 SDK if you want to build from source.
 
 ## Install
 
@@ -77,7 +78,7 @@ git commit -m "chore: refresh dist binaries for release"
 
 | Variable | Default | What it points to |
 | --- | --- | --- |
-| `QuantowerBin` | `C:\Quantower\TradingPlatform\v1.145.17\bin` | Folder containing `TradingPlatform.BusinessLayer.dll` |
+| `QuantowerBin` | `C:\Quantower\TradingPlatform\v1.147.10\bin` | Folder containing `TradingPlatform.BusinessLayer.dll` |
 | `QuantowerIndicators` | `C:\Quantower\Settings\Scripts\Indicators\VolaBubbles` | Where the built `.dll` is copied |
 
 ```powershell
@@ -147,6 +148,19 @@ Open a fresh shell after `setx` for the values to be visible.
 - **Show Open Order Indicator** — blinking dot when limit/stop orders are working.
 - **Open Order Indicator Color**, **Blink Interval (ms)**, **Show Account Names**.
 
+### MTF 3MA overlay
+
+- **Show MTF 3MA** — master toggle for moving averages, cloud, MTF EMAs, round levels, and bias tape.
+- **Source price**, **MA1/MA2/MA3 period**, **mode** (`SMA`/`EMA`), **color**.
+- **Cloud color**, **Fill between min/max period MAs**.
+- **MTF confirmation** — overlay higher-timeframe EMAs (`MTF timeframe`, **MTF EMA1/EMA2 period**, color, style, width).
+- **Show MTF Bias Tape** — long/short strip at the bottom of the chart when MTF confirmation is on. Long: MA1 < MA2 < MTF EMA1 < MTF EMA2. Short is the reverse stack.
+- **Show round levels** — horizontal lines at round prices around the last price (`Level step`, default 100 so e.g. 3600; **Levels above/below**, color, width).
+
+### Debug
+
+- **Debug overlay** — off by default. When enabled, draws a status panel on the chart and appends heartbeat lines to `C:\Quantower\Logs\VolaBubbles-debug.log`.
+
 ## How the heatmap normalizes color
 
 For each rendered cell:
@@ -159,8 +173,11 @@ For each rendered cell:
 ## Troubleshooting
 
 - **No heatmap** — confirm L2/DOM is enabled on your connection, **Show L2 Heatmap** is on, and **Heatmap Price Range** covers the visible book. Restart the indicator after enabling L2 so the subscription is sent.
-- **No historical bubbles** — trades need aggressor side (buy/sell); bar-only fallback is approximate.
+- **No historical bubbles** — trades need aggressor side (buy/sell); bar-only fallback is approximate. Also check **Hist. Bubble Lookback (min)** and that **Show Historical Bubbles** is on.
 - **No POC / market profile** — needs trade ticks or backfill; enable **VP Backfill On Start**.
+- **Tape stops after chart open or symbol switch** — reload scripts or re-add the indicator if you are on an older build. Current builds recover symbol/history after Quantower `OnClear` without `OnInit`. If two VolaBubbles entries appear, remove the stale `...\Indicators\VolaBubbles.dll` copy and keep `...\Indicators\VolaBubbles\VolaBubbles.dll`.
+- **No round levels** — enable **Show round levels**, set **Level step** (100 draws 3600, 3700, …), and confirm the level color contrasts with the chart background.
+- **Debug panel visible** — turn **Debug overlay** off. Existing chart instances may keep a previously saved `true` value until you disable it.
 
 ## Roadmap
 

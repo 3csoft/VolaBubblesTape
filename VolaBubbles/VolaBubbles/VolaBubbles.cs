@@ -201,6 +201,9 @@ namespace VolaBubbles
         [InputParameter("Market Profile Opacity (0.0..1.0)", 80)]
         public double MarketProfileOpacity = 0.55;
 
+        [InputParameter("Debug overlay", 90)]
+        public bool ShowDebugOverlay = false;
+
         // --- MTF 3MA ---
 
         [InputParameter("Show MTF 3MA", 100)]
@@ -417,7 +420,34 @@ namespace VolaBubbles
         // QT restart/workspace restore: OnInit gyakran Symbol nélkül fut.
         // A ténylegesen feliratkozott Symbol-t külön követjük, és lazy újra-attacholunk.
         private Symbol subscribedSymbol;
+        private HistoricalData boundHistory;
+        private HistoricalData hookedHistory;
+        private Symbol recoveredSymbol;
+        private HistoricalData recoveredHistory;
+        private string debugRecoverInfo = "";
         private bool mtfInitAttempted;
+        private long lastNewLastMs;
+        private long lastSubscribeMs;
+        private readonly object timerLock = new object();
+
+        // Debug számlálók — váltáskor megmutatják, hol akad el a tape.
+        private int debugInitCount;
+        private int debugClearCount;
+        private int debugUpdateCount;
+        private int debugPaintCount;
+        private int debugTimerCount;
+        private int debugNewLastCount;
+        private int debugNewLastAcceptedCount;
+        private int debugNewLastRejectedCount;
+        private int debugFlushCount;
+        private int debugSpawnedTapeBubbles;
+        private int debugPaintSkipCount;
+        private string debugLastPaintSkip = "";
+        private string debugLastError = "";
+        private string debugLastLifecycle = "";
+        private long debugLastFileLogMs;
+        private readonly object debugLogLock = new object();
+        private const string DebugLogPath = @"C:\Quantower\Logs\VolaBubbles-debug.log";
 
         // MTF 3MA állapot
         private Indicator ma1;
@@ -447,23 +477,119 @@ namespace VolaBubbles
 
         protected override void OnInit()
         {
-            // Korábbi timer eldobása (ha a Quantower OnClear nélkül hív újra-init-et).
-            var oldTimer = tapeTimer;
-            tapeTimer = null;
-            oldTimer?.Dispose();
+            debugInitCount++;
+            debugLastLifecycle = "OnInit";
+            try
+            {
+                if (File.Exists(DebugLogPath) && new FileInfo(DebugLogPath).Length > 2_000_000)
+                    File.WriteAllText(DebugLogPath, "");
+            }
+            catch { }
+            DebugLog("OnInit begin symbol=" + SafeSymbolName() + " hist=" + SafeHistoryCount());
 
-            // Korábbi backfill task leállítása.
+            // Chart megnyitás / instrumentumváltás: Quantower gyakran OnClear → OnInit,
+            // de history betöltéskor előfordul OnClear OnInit nélkül. A timer-t
+            // finally-ben mindig újraindítjuk, hogy egy init hiba se ölje meg a tape-et.
+            try
+            {
+                ResetTapeRuntime(restartClock: true);
+                boundHistory = this.HistoricalData;
+
+                if (PriceTargetsFeatureEnabled)
+                    SubscribeChartDrawings();
+
+                EnsureRuntimeReady();
+                UpdateShortName();
+            }
+            catch (Exception ex)
+            {
+                debugLastError = "OnInit: " + ex.Message;
+                DebugLog(debugLastError);
+            }
+            finally
+            {
+                EnsureTapeTimer();
+                DebugLog("OnInit end timer=" + (tapeTimer != null) + " sub=" + SafeSubscribedName() + " hist=" + SafeHistoryCount());
+            }
+        }
+
+        protected override void OnUpdate(UpdateArgs args)
+        {
+            debugUpdateCount++;
+            try { EnsureRuntimeReady(); }
+            catch (Exception ex)
+            {
+                debugLastError = "OnUpdate: " + ex.Message;
+            }
+
+            try { UpdateMtf3Ma(); }
+            catch { /* MTF hiba ne ölje meg a tape indikátort */ }
+        }
+
+        protected override void OnClear()
+        {
+            debugClearCount++;
+            debugLastLifecycle = "OnClear";
+            DebugLog("OnClear symbol=" + SafeSymbolName() + " hist=" + SafeHistoryCount() + " lasts=" + debugNewLastCount);
+
+            // Instrumentumváltáskor / history újratöltéskor a Quantower sokszor OnClear-t hív
+            // anélkül, hogy utána azonnal OnInit jönne. Itt csak leállítunk; a következő
+            // OnUpdate/OnPaint/timer EnsureRuntimeReady újraélesíti, ha a chart még él.
+            if (PriceTargetsFeatureEnabled)
+            {
+                try { UnsubscribeChartDrawings(); } catch { }
+            }
+
+            try { DisposeMtf3Ma(); } catch { }
+            mtfInitAttempted = false;
+            backfillAttempted = false;
+            boundHistory = null;
+
+            StopTapeTimer();
+
+            var cts = backfillCts;
+            backfillCts = null;
+            try { cts?.Cancel(); } catch { }
+            cts?.Dispose();
+
+            UnhookHistoryEvents();
+            UnsubscribeSymbolEvents();
+            recoveredSymbol = null;
+            recoveredHistory = null;
+            debugRecoverInfo = "cleared";
+
+            clock.Stop();
+
+            lock (stateLock)
+            {
+                tapeBubbles.Clear();
+                historicalBubbles.Clear();
+                quotePoints.Clear();
+                domColumns.Clear();
+                currentBucketVolumes.Clear();
+                profileTrades.Clear();
+            }
+        }
+
+        private void ResetTapeRuntime(bool restartClock)
+        {
+            StopTapeTimer();
+
             var oldCts = backfillCts;
             backfillCts = null;
             try { oldCts?.Cancel(); } catch { }
             oldCts?.Dispose();
 
-            clock.Restart();
+            try { DisposeMtf3Ma(); } catch { }
+
+            if (restartClock)
+                clock.Restart();
+            else if (!clock.IsRunning)
+                clock.Start();
 
             // FONTOS: az összes idő-mintavételi cursort a friss clock-hoz kell igazítani,
             // különben a clock.Restart() utáni "now (~0) - lastSample (régi nagy érték)"
             // mindig negatív lesz, és az AddQuotePoint / SampleDom soha nem ad új mintát.
-            // long.MinValue / 2 biztosítja, hogy az első tick azonnal mintát vegyen.
             currentBucketStartMs = long.MinValue / 2;
             lastQuoteSampleMs = long.MinValue / 2;
             lastHeatmapSampleMs = long.MinValue / 2;
@@ -496,59 +622,29 @@ namespace VolaBubbles
 
             backfillAttempted = false;
             mtfInitAttempted = false;
-
-            lastHeatmapSampleMs = long.MinValue / 2;
-
-            // QT restartkor a Symbol gyakran még null — a EnsureRuntimeReady később újrapróbálja.
-            EnsureRuntimeReady();
-
-            tapeTimer = new Timer(OnTapeTick, null, 0, 33);
-
-            if (PriceTargetsFeatureEnabled)
-                SubscribeChartDrawings();
-
-            UpdateShortName();
+            lastNewLastMs = 0;
+            lastSubscribeMs = 0;
         }
 
-        protected override void OnUpdate(UpdateArgs args)
+        private void EnsureTapeTimer()
         {
-            EnsureRuntimeReady();
-
-            try { UpdateMtf3Ma(); }
-            catch { /* MTF hiba ne ölje meg a tape indikátort */ }
-        }
-
-        protected override void OnClear()
-        {
-            if (PriceTargetsFeatureEnabled)
-                UnsubscribeChartDrawings();
-
-            try { DisposeMtf3Ma(); } catch { }
-            mtfInitAttempted = false;
-            backfillAttempted = false;
-
-            var t = tapeTimer;
-            tapeTimer = null;
-            t?.Dispose();
-
-            var cts = backfillCts;
-            backfillCts = null;
-            try { cts?.Cancel(); } catch { }
-            cts?.Dispose();
-
-            UnsubscribeSymbolEvents();
-
-            clock.Stop();
-
-            lock (stateLock)
+            lock (timerLock)
             {
-                tapeBubbles.Clear();
-                historicalBubbles.Clear();
-                quotePoints.Clear();
-                domColumns.Clear();
-                currentBucketVolumes.Clear();
-                profileTrades.Clear();
+                if (tapeTimer != null)
+                    return;
+                tapeTimer = new Timer(OnTapeTick, null, 0, 33);
             }
+        }
+
+        private void StopTapeTimer()
+        {
+            Timer t;
+            lock (timerLock)
+            {
+                t = tapeTimer;
+                tapeTimer = null;
+            }
+            try { t?.Dispose(); } catch { }
         }
 
         /// <summary>
@@ -560,15 +656,230 @@ namespace VolaBubbles
             if (!clock.IsRunning)
                 clock.Start();
 
+            RecoverChartBindings();
+            RebindIfHistoryOrSymbolChanged();
+            EnsureHistoryHooks();
+            EnsureTapeTimer();
             EnsureSymbolSubscriptions();
+            EnsureNewLastAlive();
             EnsureMtfInitialized();
             EnsureBackfillStarted();
         }
 
+        /// <summary>
+        /// Chart megnyitás / instrumentum / timeframe váltáskor a HistoricalData példány cserélődik.
+        /// Ha ez OnInit nélkül történik, a régi feliratkozás és a leállított timer miatt a tape meghal.
+        /// </summary>
+        private void RebindIfHistoryOrSymbolChanged()
+        {
+            var history = ResolveActiveHistory();
+            var symbol = ResolveActiveSymbol();
+
+            bool historyChanged = !ReferenceEquals(boundHistory, history);
+            bool symbolChanged = subscribedSymbol != null && !IsSameSymbol(subscribedSymbol, symbol);
+
+            if (!historyChanged && !symbolChanged)
+                return;
+
+            // Első kötés OnInit után: csak jegyezzük, ne reseteljünk újra.
+            if (boundHistory == null && subscribedSymbol == null && historyChanged && symbol == null && history == null)
+                return;
+
+            if (boundHistory != null || subscribedSymbol != null)
+            {
+                ResetTapeRuntime(restartClock: true);
+                UnsubscribeSymbolEvents();
+            }
+
+            boundHistory = history;
+        }
+
+        private HistoricalData ResolveActiveHistory()
+        {
+            try
+            {
+                if (this.HistoricalData != null)
+                    return this.HistoricalData;
+            }
+            catch { }
+
+            return recoveredHistory;
+        }
+
+        private Symbol ResolveActiveSymbol()
+        {
+            try
+            {
+                if (this.Symbol != null)
+                    return this.Symbol;
+            }
+            catch { }
+
+            try
+            {
+                var historySymbol = ResolveActiveHistory()?.Symbol;
+                if (historySymbol != null)
+                    return historySymbol;
+            }
+            catch { }
+
+            return recoveredSymbol;
+        }
+
+        /// <summary>
+        /// Váltáskor a Quantower OnClear-t hív, OnInit-et nem. Ilyenkor this.Symbol
+        /// és this.HistoricalData null marad, miközben a chart tovább él.
+        /// A chart objektumról visszafejtjük a Symbol/History kötést.
+        /// </summary>
+        private void RecoverChartBindings()
+        {
+            try
+            {
+                if (this.Symbol != null)
+                    recoveredSymbol = this.Symbol;
+            }
+            catch { }
+
+            try
+            {
+                if (this.HistoricalData != null)
+                    recoveredHistory = this.HistoricalData;
+            }
+            catch { }
+
+            if (this.Symbol != null && this.HistoricalData != null)
+            {
+                debugRecoverInfo = "native";
+                return;
+            }
+
+            if (this.Symbol == null && recoveredSymbol != null && recoveredHistory != null)
+            {
+                debugRecoverInfo = (recoveredSymbol.Name ?? "?") + "/hd:" + SafeHistoryCountOf(recoveredHistory);
+                return;
+            }
+
+            var chart = this.CurrentChart;
+            if (chart == null)
+            {
+                debugRecoverInfo = "no-chart";
+                return;
+            }
+
+            if (recoveredSymbol == null)
+                recoveredSymbol = FindTypedMember<Symbol>(chart, "Symbol")
+                    ?? FindTypedMember<Symbol>(chart.MainWindow, "Symbol")
+                    ?? FindTypedMemberDeep<Symbol>(chart, 0);
+
+            if (recoveredHistory == null)
+                recoveredHistory = FindTypedMember<HistoricalData>(chart, "HistoricalData")
+                    ?? FindTypedMember<HistoricalData>(chart, "History")
+                    ?? FindTypedMember<HistoricalData>(chart.MainWindow, "HistoricalData")
+                    ?? FindTypedMemberDeep<HistoricalData>(chart, 0);
+
+            if (recoveredSymbol == null && recoveredHistory?.Symbol != null)
+                recoveredSymbol = recoveredHistory.Symbol;
+
+            debugRecoverInfo = (recoveredSymbol?.Name ?? "null") + "/hd:" + SafeHistoryCountOf(recoveredHistory);
+        }
+
+        private static string SafeHistoryCountOf(HistoricalData hd)
+        {
+            try { return hd == null ? "-" : hd.Count.ToString(); }
+            catch { return "?"; }
+        }
+
+        private static T FindTypedMember<T>(object obj, string name) where T : class
+        {
+            if (obj == null || string.IsNullOrEmpty(name))
+                return null;
+
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            try
+            {
+                var prop = obj.GetType().GetProperty(name, flags);
+                if (prop != null && typeof(T).IsAssignableFrom(prop.PropertyType))
+                    return prop.GetValue(obj) as T;
+            }
+            catch { }
+
+            try
+            {
+                var field = obj.GetType().GetField(name, flags);
+                if (field != null && typeof(T).IsAssignableFrom(field.FieldType))
+                    return field.GetValue(obj) as T;
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static T FindTypedMemberDeep<T>(object obj, int depth) where T : class
+        {
+            if (obj == null || depth > 2)
+                return null;
+
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            Type type;
+            try { type = obj.GetType(); }
+            catch { return null; }
+
+            try
+            {
+                foreach (var prop in type.GetProperties(flags))
+                {
+                    if (prop.GetIndexParameters().Length > 0) continue;
+                    if (!typeof(T).IsAssignableFrom(prop.PropertyType)) continue;
+                    try
+                    {
+                        if (prop.GetValue(obj) is T match)
+                            return match;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            if (depth >= 2)
+                return null;
+
+            try
+            {
+                foreach (var prop in type.GetProperties(flags))
+                {
+                    if (prop.GetIndexParameters().Length > 0) continue;
+                    if (prop.PropertyType.IsPrimitive || prop.PropertyType == typeof(string)) continue;
+                    if (typeof(Delegate).IsAssignableFrom(prop.PropertyType)) continue;
+                    object child;
+                    try { child = prop.GetValue(obj); }
+                    catch { continue; }
+                    if (child == null || ReferenceEquals(child, obj)) continue;
+                    var nested = FindTypedMemberDeep<T>(child, depth + 1);
+                    if (nested != null) return nested;
+                }
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static bool IsSameSymbol(Symbol a, Symbol b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            try
+            {
+                if (!string.IsNullOrEmpty(a.UniqueId) && a.UniqueId == b.UniqueId)
+                    return true;
+            }
+            catch { }
+            return false;
+        }
+
         private void EnsureSymbolSubscriptions()
         {
-            var symbol = this.Symbol;
-            if (ReferenceEquals(subscribedSymbol, symbol))
+            var symbol = ResolveActiveSymbol();
+            if (subscribedSymbol != null && IsSameSymbol(subscribedSymbol, symbol) && ReferenceEquals(subscribedSymbol, symbol))
                 return;
 
             UnsubscribeSymbolEvents();
@@ -576,13 +887,97 @@ namespace VolaBubbles
             if (symbol == null)
                 return;
 
-            // Defensive: leiratkozás előbb, hogy ne duplázódjon a handler.
-            symbol.NewLast -= Symbol_NewLast;
-            symbol.NewLevel2 -= Symbol_NewLevel2;
-            symbol.NewLast += Symbol_NewLast;
-            // L2: a feliratkozás kéri a vendor order book streamjét (heatmap-hez szükséges).
-            symbol.NewLevel2 += Symbol_NewLevel2;
-            subscribedSymbol = symbol;
+            try
+            {
+                // Defensive: leiratkozás előbb, hogy ne duplázódjon a handler.
+                symbol.NewLast -= Symbol_NewLast;
+                symbol.NewLevel2 -= Symbol_NewLevel2;
+                symbol.NewLast += Symbol_NewLast;
+                // L2: a feliratkozás kéri a vendor order book streamjét (heatmap-hez szükséges).
+                symbol.NewLevel2 += Symbol_NewLevel2;
+                subscribedSymbol = symbol;
+                lastSubscribeMs = clock.IsRunning ? clock.ElapsedMilliseconds : 0;
+            }
+            catch
+            {
+                subscribedSymbol = null;
+            }
+        }
+
+        /// <summary>
+        /// Instrumentumváltás után a NewLast feliratkozás néha "élőnek" tűnik, de nem jön tick.
+        /// Ha a timer fut és régóta nincs trade, újrafeliratkozunk.
+        /// </summary>
+        private void EnsureNewLastAlive()
+        {
+            if (subscribedSymbol == null)
+                return;
+
+            long now = clock.IsRunning ? clock.ElapsedMilliseconds : 0;
+            long lastAliveMs = lastNewLastMs > 0 ? lastNewLastMs : lastSubscribeMs;
+            if (lastAliveMs > 0 && now - lastAliveMs < 8000)
+                return;
+            if (lastAliveMs <= 0 && now < 8000)
+                return;
+
+            var symbol = subscribedSymbol;
+            subscribedSymbol = null;
+            try
+            {
+                symbol.NewLast -= Symbol_NewLast;
+                symbol.NewLevel2 -= Symbol_NewLevel2;
+            }
+            catch { }
+
+            EnsureSymbolSubscriptions();
+            lastNewLastMs = now; // ne pörögjön újra 8 mp-ig
+        }
+
+        private void EnsureHistoryHooks()
+        {
+            var history = ResolveActiveHistory();
+            if (ReferenceEquals(hookedHistory, history))
+                return;
+
+            UnhookHistoryEvents();
+            if (history == null)
+                return;
+
+            try
+            {
+                history.NewHistoryItem += History_NewHistoryItem;
+                history.HistoryItemUpdated += History_HistoryItemUpdated;
+                hookedHistory = history;
+            }
+            catch
+            {
+                hookedHistory = null;
+            }
+        }
+
+        private void UnhookHistoryEvents()
+        {
+            if (hookedHistory == null)
+                return;
+
+            try
+            {
+                hookedHistory.NewHistoryItem -= History_NewHistoryItem;
+                hookedHistory.HistoryItemUpdated -= History_HistoryItemUpdated;
+            }
+            catch { }
+
+            hookedHistory = null;
+        }
+
+        private void History_NewHistoryItem(object sender, HistoryEventArgs e)
+        {
+            try { EnsureRuntimeReady(); } catch { }
+        }
+
+        private void History_HistoryItemUpdated(object sender, HistoryEventArgs e)
+        {
+            try { EnsureRuntimeReady(); } catch { }
         }
 
         private void UnsubscribeSymbolEvents()
@@ -624,7 +1019,7 @@ namespace VolaBubbles
         {
             if (backfillAttempted)
                 return;
-            if (this.Symbol == null)
+            if (ResolveActiveSymbol() == null)
                 return;
 
             bool vp = IsVolumeProfileActive && VolumeProfileBackfill;
@@ -658,9 +1053,10 @@ namespace VolaBubbles
 
         private double GetActualStep()
         {
-            if (this.Symbol == null) return PriceStep > 0 ? PriceStep : 0.25;
-            if (PriceStep <= 0 || PriceStep < this.Symbol.TickSize)
-                return this.Symbol.TickSize;
+            var symbol = ResolveActiveSymbol();
+            if (symbol == null) return PriceStep > 0 ? PriceStep : 0.25;
+            if (PriceStep <= 0 || PriceStep < symbol.TickSize)
+                return symbol.TickSize;
             return PriceStep;
         }
 
@@ -676,43 +1072,88 @@ namespace VolaBubbles
 
         private void Symbol_NewLast(Symbol symbol, Last last)
         {
-            double roundedPrice = GetRoundedPrice(last.Price);
-            long now = clock.ElapsedMilliseconds;
-
-            lock (stateLock)
+            try
             {
-                // A volume profile minden trade-et regisztrál, aggressor flag-től függetlenül.
-                // Ez ad a POC-nak teljes képet, akkor is, ha a vendor nem küld AggressorFlag-et.
-                if (IsVolumeProfileActive && last.Size > 0)
+                if (last == null || last.Size <= 0) return;
+
+                debugNewLastCount++;
+                lastNewLastMs = clock.IsRunning ? clock.ElapsedMilliseconds : lastNewLastMs;
+
+                double roundedPrice = GetRoundedPrice(last.Price);
+                long now = clock.ElapsedMilliseconds;
+                var aggressor = ResolveAggressor(last);
+
+                lock (stateLock)
                 {
-                    profileTrades.Add(new ProfileTrade
+                    // A volume profile minden trade-et regisztrál, aggressor flag-től függetlenül.
+                    if (IsVolumeProfileActive)
                     {
-                        TimeMs = now,
-                        Price = roundedPrice,
-                        Size = last.Size
-                    });
+                        profileTrades.Add(new ProfileTrade
+                        {
+                            TimeMs = now,
+                            Price = roundedPrice,
+                            Size = last.Size
+                        });
+                    }
+
+                    if (aggressor == AggressorFlag.NotSet)
+                    {
+                        debugNewLastRejectedCount++;
+                        return;
+                    }
+
+                    debugNewLastAcceptedCount++;
+
+                    if (!currentBucketVolumes.TryGetValue(roundedPrice, out var pld))
+                    {
+                        pld = new PriceLevelData();
+                        currentBucketVolumes[roundedPrice] = pld;
+                    }
+
+                    if (aggressor == AggressorFlag.Buy)
+                        pld.BuyVolume += last.Size;
+                    else
+                        pld.SellVolume += last.Size;
                 }
-
-                // A delta-alapú bubble logikához szükség van az aggressor flag-re.
-                if (last.AggressorFlag == AggressorFlag.NotSet) return;
-
-                if (!currentBucketVolumes.TryGetValue(roundedPrice, out var pld))
-                {
-                    pld = new PriceLevelData();
-                    currentBucketVolumes[roundedPrice] = pld;
-                }
-
-                if (last.AggressorFlag == AggressorFlag.Buy)
-                    pld.BuyVolume += last.Size;
-                else
-                    pld.SellVolume += last.Size;
             }
+            catch { /* instrumentumváltás közbeni tick ne ölje meg a feliratkozást */ }
+        }
+
+        private AggressorFlag ResolveAggressor(Last last)
+        {
+            if (last.AggressorFlag == AggressorFlag.Buy || last.AggressorFlag == AggressorFlag.Sell)
+                return last.AggressorFlag;
+
+            try
+            {
+                if (last.TickDirection == TickDirection.Up)
+                    return AggressorFlag.Buy;
+                if (last.TickDirection == TickDirection.Down)
+                    return AggressorFlag.Sell;
+            }
+            catch { }
+
+            try
+            {
+                var symbol = ResolveActiveSymbol();
+                if (symbol != null)
+                {
+                    if (symbol.Ask > 0 && last.Price >= symbol.Ask)
+                        return AggressorFlag.Buy;
+                    if (symbol.Bid > 0 && last.Price <= symbol.Bid)
+                        return AggressorFlag.Sell;
+                }
+            }
+            catch { }
+
+            return AggressorFlag.NotSet;
         }
 
         private void OnTapeTick(object state)
         {
             try
             {
+                debugTimerCount++;
                 EnsureRuntimeReady();
                 long now = clock.ElapsedMilliseconds;
 
@@ -752,8 +1193,13 @@ namespace VolaBubbles
 
                 try { this.CurrentChart?.RedrawBuffer(); }
                 catch { /* chart not ready */ }
+
+                MaybeWriteDebugHeartbeat();
             }
-            catch { /* swallow timer exceptions to keep the loop alive */ }
+            catch (Exception ex)
+            {
+                debugLastError = "Timer: " + ex.Message;
+            }
         }
 
         private void FlushBucket(long now)
@@ -780,6 +1226,7 @@ namespace VolaBubbles
                         Delta = delta,
                         Volume = volume
                     });
+                    debugSpawnedTapeBubbles++;
                 }
 
                 if (ShowHistoricalBubbles)
@@ -791,6 +1238,7 @@ namespace VolaBubbles
 
             currentBucketVolumes.Clear();
             currentBucketStartMs = now;
+            debugFlushCount++;
         }
 
         private static DateTime GetCurrentChartTime()
@@ -807,7 +1255,7 @@ namespace VolaBubbles
         {
             try
             {
-                var hd = this.HistoricalData;
+                var hd = ResolveActiveHistory();
                 if (hd != null && hd.Count > 0 && hd[0] != null)
                     return hd[0].TimeLeft;
             }
@@ -844,11 +1292,12 @@ namespace VolaBubbles
 
         private void AddQuotePoint(long now)
         {
-            if (!ShowBidAskLines || this.Symbol == null) return;
+            var quoteSymbol = ResolveActiveSymbol();
+            if (!ShowBidAskLines || quoteSymbol == null) return;
             if (now - lastQuoteSampleMs < QuoteSampleIntervalMs) return;
 
-            double bid = this.Symbol.Bid;
-            double ask = this.Symbol.Ask;
+            double bid = quoteSymbol.Bid;
+            double ask = quoteSymbol.Ask;
             if (bid <= 0 && ask <= 0) return;
 
             quotePoints.Add(new QuotePoint
@@ -863,10 +1312,11 @@ namespace VolaBubbles
 
         private void SampleDom(long now)
         {
-            if (!ShowHeatmap || this.Symbol == null) return;
+            var domSymbol = ResolveActiveSymbol();
+            if (!ShowHeatmap || domSymbol == null) return;
             if (HeatmapSampleMs > 0 && now - lastHeatmapSampleMs < HeatmapSampleMs) return;
 
-            var dom = this.Symbol.DepthOfMarket;
+            var dom = domSymbol.DepthOfMarket;
             if (dom == null) return;
 
             try
@@ -935,79 +1385,336 @@ namespace VolaBubbles
             // ne blokkolja a tape rajzolást.
             try { base.OnPaintChart(args); } catch { }
 
-            EnsureRuntimeReady();
+            debugPaintCount++;
+            float debugTapeLeft = 0, debugTapeRight = 0;
+            int debugTapeBubbles = 0, debugQuotes = 0, debugBuckets = 0;
 
-            var chart = this.CurrentChart;
-            if (chart == null) return;
-
-            // Chart overlay-k — history/tape nélkül is rajzolódnak.
-            // MTF paint soha ne akadályozza a tape rajzolást (try/catch + a tape előbb megy).
-            try { DrawOpenOrderIndicator(args); } catch { }
-            if (PriceTargetsFeatureEnabled)
+            try
             {
-                try { DrawPriceTargetsTickLabel(args); } catch { }
-            }
-            UpdateShortName();
+                EnsureRuntimeReady();
 
-            var mainWindow = chart.MainWindow;
-            if (mainWindow == null) return;
+                var chart = this.CurrentChart;
+                if (chart == null)
+                {
+                    MarkPaintSkip("chart=null");
+                    try { DrawDebugOverlay(args, debugTapeLeft, debugTapeRight, debugTapeBubbles, debugQuotes, debugBuckets); } catch { }
+                    return;
+                }
 
-            var converter = mainWindow.CoordinatesConverter;
-            if (converter == null) return;
+                // Chart overlay-k — history/tape nélkül is rajzolódnak.
+                try { DrawOpenOrderIndicator(args); } catch { }
+                if (PriceTargetsFeatureEnabled)
+                {
+                    try { DrawPriceTargetsTickLabel(args); } catch { }
+                }
+                UpdateShortName();
 
-            if (this.HistoricalData == null || this.HistoricalData.Count == 0)
-            {
+                var mainWindow = chart.MainWindow;
+                if (mainWindow == null)
+                {
+                    MarkPaintSkip("MainWindow=null");
+                    try { DrawDebugOverlay(args, debugTapeLeft, debugTapeRight, debugTapeBubbles, debugQuotes, debugBuckets); } catch { }
+                    return;
+                }
+
+                var converter = mainWindow.CoordinatesConverter;
+                if (converter == null)
+                {
+                    MarkPaintSkip("converter=null");
+                    try { DrawDebugOverlay(args, debugTapeLeft, debugTapeRight, debugTapeBubbles, debugQuotes, debugBuckets); } catch { }
+                    return;
+                }
+
+                // Instrumentumváltás után a HistoricalData átmenetileg üres lehet,
+                // miközben a chart már mutat gyertyákat — a tape-et ilyenkor is rajzoljuk.
+                bool layoutOk = TryGetTapeLayout(chart, mainWindow, converter, out float tapeLeftX, out float tapeRightX, out float top, out float height);
+                debugTapeLeft = tapeLeftX;
+                debugTapeRight = tapeRightX;
+
+                lock (stateLock)
+                {
+                    debugTapeBubbles = tapeBubbles.Count;
+                    debugQuotes = quotePoints.Count;
+                    debugBuckets = currentBucketVolumes.Count;
+                }
+
+                if (!layoutOk || args.Graphics == null)
+                {
+                    MarkPaintSkip(!layoutOk ? "tapeLayout=fail barsW=" + chart.BarsWidth.ToString("0.##") : "Graphics=null");
+                }
+                else
+                {
+                    debugLastPaintSkip = "ok";
+                    Graphics gr = args.Graphics;
+                    var state = gr.Save();
+                    try
+                    {
+                        gr.SmoothingMode = SmoothingMode.AntiAlias;
+
+                        try { DrawHistoricalBubbles(gr, converter, tapeLeftX, top, height); } catch { }
+
+                        gr.SetClip(new RectangleF(tapeLeftX, top, tapeRightX - tapeLeftX, height));
+
+                        if (ShowHeatmap)
+                        {
+                            try
+                            {
+                                long now = clock.ElapsedMilliseconds;
+                                lock (stateLock)
+                                    SampleDom(now);
+                                DrawHeatmap(gr, converter, tapeLeftX, tapeRightX);
+                            }
+                            catch { }
+                        }
+
+                        try { DrawMarketProfile(gr, converter, tapeLeftX, tapeRightX); } catch { }
+                        try { DrawVolumeProfilePoc(gr, converter, tapeLeftX, tapeRightX); } catch { }
+                        try { DrawBidAskLines(gr, converter, tapeLeftX, tapeRightX); } catch { }
+                        try { DrawBubbles(gr, converter, tapeLeftX, tapeRightX); } catch { }
+                    }
+                    finally
+                    {
+                        gr.Restore(state);
+                    }
+                }
+
                 try { PaintMtfRoundLevels(args); } catch { }
                 try { PaintMtfBiasTape(args); } catch { }
-                return;
+                try { DrawDebugOverlay(args, debugTapeLeft, debugTapeRight, debugTapeBubbles, debugQuotes, debugBuckets); } catch { }
             }
+            catch (Exception ex)
+            {
+                debugLastError = "Paint: " + ex.Message;
+                MarkPaintSkip("paint-ex");
+                try { DrawDebugOverlay(args, debugTapeLeft, debugTapeRight, debugTapeBubbles, debugQuotes, debugBuckets); } catch { }
+            }
+        }
+
+        private void MarkPaintSkip(string reason)
+        {
+            debugPaintSkipCount++;
+            debugLastPaintSkip = reason ?? "";
+        }
+
+        private void DrawDebugOverlay(
+            PaintChartEventArgs args,
+            float tapeLeftX,
+            float tapeRightX,
+            int tapeBubbleCount,
+            int quoteCount,
+            int bucketCount)
+        {
+            if (!ShowDebugOverlay || args?.Graphics == null)
+                return;
+
+            long now = clock.IsRunning ? clock.ElapsedMilliseconds : 0;
+            long lastAge = lastNewLastMs > 0 && now >= lastNewLastMs ? now - lastNewLastMs : -1;
+            int histCount = 0;
+            try { histCount = ResolveActiveHistory()?.Count ?? 0; } catch { }
+
+            string[] lines =
+            {
+                "VB DEBUG  init=" + debugInitCount + " clear=" + debugClearCount + " last=" + debugLastLifecycle,
+                "upd=" + debugUpdateCount + " paint=" + debugPaintCount + " timer=" + debugTimerCount + " clock=" + (clock.IsRunning ? "on" : "off") + " tmr=" + (tapeTimer != null ? "on" : "off"),
+                "sym=" + SafeSymbolName() + " sub=" + SafeSubscribedName() + " hist=" + histCount + " count=" + SafeIndicatorCount() + " rec=" + debugRecoverInfo,
+                "NewLast=" + debugNewLastCount + " ok=" + debugNewLastAcceptedCount + " skipAgg=" + debugNewLastRejectedCount + " ageMs=" + lastAge,
+                "flush=" + debugFlushCount + " spawned=" + debugSpawnedTapeBubbles + " liveBub=" + tapeBubbleCount + " quotes=" + quoteCount + " bucketPx=" + bucketCount,
+                "paintSkip=" + debugPaintSkipCount + " reason=" + debugLastPaintSkip + " tapeX=" + tapeLeftX.ToString("0") + ".." + tapeRightX.ToString("0"),
+                "bid=" + SafeBidAsk() + " err=" + (string.IsNullOrEmpty(debugLastError) ? "-" : debugLastError)
+            };
+
+            var gr = args.Graphics;
+            using (var font = new Font("Consolas", 8.5f, FontStyle.Bold))
+            using (var bg = new SolidBrush(Color.FromArgb(190, 0, 0, 0)))
+            using (var fg = new SolidBrush(Color.Yellow))
+            {
+                float x = args.Rectangle.Left + 8;
+                float y = args.Rectangle.Top + 28;
+                float maxW = 0;
+                float lineH = font.GetHeight(gr) + 1;
+                foreach (var line in lines)
+                {
+                    var sz = gr.MeasureString(line, font);
+                    if (sz.Width > maxW) maxW = sz.Width;
+                }
+                gr.FillRectangle(bg, x - 4, y - 3, maxW + 10, lineH * lines.Length + 8);
+                foreach (var line in lines)
+                {
+                    gr.DrawString(line, font, fg, x, y);
+                    y += lineH;
+                }
+            }
+        }
+
+        private void MaybeWriteDebugHeartbeat()
+        {
+            if (!ShowDebugOverlay) return;
+            long now = clock.IsRunning ? clock.ElapsedMilliseconds : 0;
+            if (now - debugLastFileLogMs < 2000) return;
+            debugLastFileLogMs = now;
+
+            int liveBub = 0, quotes = 0, buckets = 0;
+            lock (stateLock)
+            {
+                liveBub = tapeBubbles.Count;
+                quotes = quotePoints.Count;
+                buckets = currentBucketVolumes.Count;
+            }
+
+            DebugLog(
+                "HB init=" + debugInitCount +
+                " clear=" + debugClearCount +
+                " life=" + debugLastLifecycle +
+                " upd=" + debugUpdateCount +
+                " paint=" + debugPaintCount +
+                " timer=" + debugTimerCount +
+                " tmr=" + (tapeTimer != null) +
+                " sym=" + SafeSymbolName() +
+                " sub=" + SafeSubscribedName() +
+                " hist=" + SafeHistoryCount() +
+                " rec=" + debugRecoverInfo +
+                " lastN=" + debugNewLastCount +
+                " lastOk=" + debugNewLastAcceptedCount +
+                " lastSkip=" + debugNewLastRejectedCount +
+                " flush=" + debugFlushCount +
+                " spawned=" + debugSpawnedTapeBubbles +
+                " liveBub=" + liveBub +
+                " quotes=" + quotes +
+                " buckets=" + buckets +
+                " skip=" + debugLastPaintSkip +
+                " err=" + debugLastError);
+        }
+
+        private void DebugLog(string message)
+        {
+            if (!ShowDebugOverlay) return;
+            try
+            {
+                string line = DateTime.Now.ToString("HH:mm:ss.fff") + " " + message + Environment.NewLine;
+                lock (debugLogLock)
+                {
+                    var dir = Path.GetDirectoryName(DebugLogPath);
+                    if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                        Directory.CreateDirectory(dir);
+                    File.AppendAllText(DebugLogPath, line);
+                }
+            }
+            catch { }
+
+            try { Core.Instance?.Loggers?.Log(message, LoggingLevel.Trading); } catch { }
+        }
+
+        private string SafeSymbolName()
+        {
+            try { return ResolveActiveSymbol()?.Name ?? this.Symbol?.Name ?? "null"; }
+            catch { return "?"; }
+        }
+
+        private string SafeSubscribedName()
+        {
+            try { return subscribedSymbol?.Name ?? "null"; }
+            catch { return "?"; }
+        }
+
+        private string SafeHistoryCount()
+        {
+            try { return (ResolveActiveHistory()?.Count ?? -1).ToString(); }
+            catch { return "?"; }
+        }
+
+        private string SafeIndicatorCount()
+        {
+            try { return this.Count.ToString(); }
+            catch { return "?"; }
+        }
+
+        private string SafeBidAsk()
+        {
+            try
+            {
+                var s = ResolveActiveSymbol();
+                if (s == null) return "null";
+                return s.Bid.ToString("0.##") + "/" + s.Ask.ToString("0.##");
+            }
+            catch { return "?"; }
+        }
+
+        private bool TryGetTapeLayout(
+            IChart chart,
+            IChartWindow mainWindow,
+            IChartWindowCoordinatesConverter converter,
+            out float tapeLeftX,
+            out float tapeRightX,
+            out float top,
+            out float height)
+        {
+            tapeLeftX = 0;
+            tapeRightX = 0;
+            top = 0;
+            height = 0;
+
+            if (chart == null || mainWindow == null || converter == null)
+                return false;
 
             double barsWidth = chart.BarsWidth;
-            if (barsWidth <= 0) return;
+            if (barsWidth <= 0)
+                barsWidth = 8;
 
-            var lastBar = this.HistoricalData[0];
-            float lastBarLeftX = (float)converter.GetChartX(lastBar.TimeLeft);
-            float tapeLeftX = lastBarLeftX + (float)barsWidth;
-            float tapeRightX = tapeLeftX + TapeWidthBars * (float)barsWidth;
+            var clientRect = mainWindow.ClientRectangle;
+            top = clientRect.Top;
+            height = clientRect.Bottom - clientRect.Top;
+            if (height <= 0)
+                return false;
 
-            if (tapeRightX > tapeLeftX && args.Graphics != null)
+            if (!TryGetLastBarLeftX(converter, out float lastBarLeftX))
             {
-                var clientRect = mainWindow.ClientRectangle;
-                float top = clientRect.Top;
-                float height = clientRect.Bottom - clientRect.Top;
-
-                Graphics gr = args.Graphics;
-                var state = gr.Save();
-                try
-                {
-                    gr.SmoothingMode = SmoothingMode.AntiAlias;
-
-                    DrawHistoricalBubbles(gr, converter, tapeLeftX, top, height);
-
-                    gr.SetClip(new RectangleF(tapeLeftX, top, tapeRightX - tapeLeftX, height));
-
-                    if (ShowHeatmap)
-                    {
-                        long now = clock.ElapsedMilliseconds;
-                        lock (stateLock)
-                            SampleDom(now);
-                        DrawHeatmap(gr, converter, tapeLeftX, tapeRightX);
-                    }
-
-                    DrawMarketProfile(gr, converter, tapeLeftX, tapeRightX);
-                    DrawVolumeProfilePoc(gr, converter, tapeLeftX, tapeRightX);
-
-                    DrawBidAskLines(gr, converter, tapeLeftX, tapeRightX);
-                    DrawBubbles(gr, converter, tapeLeftX, tapeRightX);
-                }
-                finally
-                {
-                    gr.Restore(state);
-                }
+                int rightOffset = 0;
+                try { rightOffset = Math.Max(0, chart.RightOffset); } catch { }
+                lastBarLeftX = clientRect.Right - (rightOffset + 1) * (float)barsWidth;
             }
 
-            try { PaintMtfRoundLevels(args); } catch { }
-            try { PaintMtfBiasTape(args); } catch { }
+            tapeLeftX = lastBarLeftX + (float)barsWidth;
+            int widthBars = TapeWidthBars > 0 ? TapeWidthBars : 20;
+            tapeRightX = tapeLeftX + widthBars * (float)barsWidth;
+
+            // Ha a számolt tape teljesen kicsúszik a látható ablakból, a chart jobb szélére dokkoljuk.
+            if (tapeRightX < clientRect.Left + 2 || tapeLeftX > clientRect.Right - 2)
+            {
+                float width = Math.Max(40f, widthBars * (float)barsWidth);
+                tapeRightX = clientRect.Right;
+                tapeLeftX = Math.Max(clientRect.Left, tapeRightX - width);
+            }
+
+            return tapeRightX > tapeLeftX + 1;
+        }
+
+        private bool TryGetLastBarLeftX(IChartWindowCoordinatesConverter converter, out float lastBarLeftX)
+        {
+            lastBarLeftX = 0;
+            try
+            {
+                var hd = ResolveActiveHistory();
+                if (hd != null && hd.Count > 0 && hd[0] != null)
+                {
+                    lastBarLeftX = (float)converter.GetChartX(hd[0].TimeLeft);
+                    if (IsFinite(lastBarLeftX))
+                        return true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (this.Count > 0)
+                {
+                    lastBarLeftX = (float)converter.GetChartX(Time(0));
+                    if (IsFinite(lastBarLeftX))
+                        return true;
+                }
+            }
+            catch { }
+
+            return false;
         }
 
         private void DrawBidAskLines(Graphics gr, IChartWindowCoordinatesConverter converter, float tapeLeftX, float tapeRightX)
@@ -1068,10 +1775,11 @@ namespace VolaBubbles
             PointF? lastBid,
             PointF? lastAsk)
         {
-            if (this.Symbol == null) return;
+            var liveSymbol = ResolveActiveSymbol();
+            if (liveSymbol == null) return;
 
-            double bid = this.Symbol.Bid;
-            double ask = this.Symbol.Ask;
+            double bid = liveSymbol.Bid;
+            double ask = liveSymbol.Ask;
 
             // A "farkat" halványan és vékonyabban húzzuk ki, hogy ne tűnjön ugyanolyan tömörnek,
             // mint a buborékokkal mozgó történeti trail.
@@ -3448,34 +4156,49 @@ namespace VolaBubbles
 
         private void PaintMtfRoundLevels(PaintChartEventArgs args)
         {
-            if (!ShowMtf3Ma || !ShowRoundLevels || LevelStep <= 0 || LevelsAboveBelow <= 0)
+            if (!ShowRoundLevels || LevelStep <= 0 || LevelsAboveBelow <= 0)
                 return;
 
             // MainWindow-t használunk (Windows[index] a v1.147-ben lehet null / NRE).
             var window = CurrentChart?.MainWindow;
-            if (window == null || !window.IsMainWindow)
+            if (window == null)
                 return;
+
+            // Ha a paint nem a főablakra jön, ne rajzoljunk a volume panelre.
+            try
+            {
+                var windows = CurrentChart?.Windows;
+                if (windows != null && args != null && args.WindowIndex >= 0 && args.WindowIndex < windows.Length)
+                {
+                    var paintWindow = windows[args.WindowIndex];
+                    if (paintWindow != null && !paintWindow.IsMainWindow)
+                        return;
+                }
+            }
+            catch { }
 
             var graphics = args?.Graphics;
             var converter = window.CoordinatesConverter;
             if (graphics == null || converter == null)
                 return;
 
-            double price;
-            try { price = GetPrice(PriceType.Close); }
-            catch { return; }
-            if (!IsFinite(price))
+            double price = ResolveRoundLevelPrice();
+            if (!IsFinite(price) || price <= 0)
                 return;
 
             var step = (double)LevelStep;
             var baseBelow = Math.Floor(price / step) * step;
             var baseAbove = baseBelow + step;
 
-            var left = args.Rectangle.Left;
-            var right = args.Rectangle.Right;
+            var clipRect = window.ClientRectangle;
+            if (clipRect.Width <= 0 || clipRect.Height <= 0)
+                clipRect = args.Rectangle;
+
+            var left = clipRect.Left;
+            var right = clipRect.Right;
 
             var previousClip = graphics.ClipBounds;
-            graphics.SetClip(args.Rectangle);
+            graphics.SetClip(clipRect);
 
             using var pen = new Pen(LevelColor, Math.Max(1, LevelWidth));
 
@@ -3486,6 +4209,45 @@ namespace VolaBubbles
             }
 
             graphics.SetClip(previousClip);
+        }
+
+        private double ResolveRoundLevelPrice()
+        {
+            try
+            {
+                double close = GetPrice(PriceType.Close);
+                if (IsFinite(close) && close > 0)
+                    return close;
+            }
+            catch { }
+
+            try
+            {
+                var hd = ResolveActiveHistory();
+                if (hd != null && hd.Count > 0)
+                {
+                    if (hd[0] is HistoryItemBar bar && IsFinite(bar.Close) && bar.Close > 0)
+                        return bar.Close;
+                    if (hd[0] is HistoryItemLast tick && IsFinite(tick.Price) && tick.Price > 0)
+                        return tick.Price;
+                }
+            }
+            catch { }
+
+            try
+            {
+                var symbol = ResolveActiveSymbol();
+                if (symbol != null)
+                {
+                    if (IsFinite(symbol.Last) && symbol.Last > 0)
+                        return symbol.Last;
+                    if (IsFinite(symbol.Bid) && symbol.Bid > 0)
+                        return symbol.Bid;
+                }
+            }
+            catch { }
+
+            return double.NaN;
         }
 
         private static void DrawMtfLevelLine(Graphics graphics, IChartWindowCoordinatesConverter converter, Pen pen, int left, int right, double price)
